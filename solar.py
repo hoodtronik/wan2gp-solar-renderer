@@ -1,7 +1,7 @@
 """SolarRenderer's sampling contract on WanGP's H3 pipeline, for one generate() at a time.
 
 Upstream (scripts/render.py, comfyui/nodes.py) needs four things beyond its two LoRAs. WanGP has each of them behind a switch:
-1. Structure video and first frame laid over the target as frame-aligned keyframes: pipeline.H3_ALIGNED_CONTROL_VIDEO.
+1. Structure video and first frame laid over the target as frame-aligned keyframes: video_prompt_type "2" (older WanGP: pipeline.H3_ALIGNED_CONTROL_VIDEO).
 2. The prompt encoder sees both as <Video 1> and <Video 2> at 2 fps: the aligned path hides them, so _encode_prompt is wrapped.
 3. Four evaluations with fresh noise between them, shift 12 / audio 3: the Pika re-noise solver with another schedule.
 4. The soundtrack held at encoded silence: a transformer forward pre-hook.
@@ -23,7 +23,7 @@ FPS = 24
 SILENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "h3_silence_153_158_170.safetensors")
 _GENERATE_PARAMS = ("loras_selected", "input_frames", "image_start", "video_prompt_type", "sample_solver", "sampling_steps", "shift", "seed",
                     "height", "width", "custom_settings", "refinement_mode")
-_MODULE_NAMES = ("H3_ALIGNED_CONTROL_VIDEO", "PIKA_SOLVER", "PIKA_STEPS", "pika_sigma_schedule", "_as_video", "_qwen_frames", "_resize_video")
+_MODULE_NAMES = ("PIKA_SOLVER", "PIKA_STEPS", "pika_sigma_schedule", "_as_video", "_qwen_frames", "_resize_video")
 _FORWARD_PARAMS = ["self", "video_x", "audio_x", "sigma_video", "sigma_audio", "context", "payload"]
 
 
@@ -130,21 +130,30 @@ def install(pipeline_cls):
             return encode_prompt(prompt, [*items, *presentation])
 
         # these module globals are read inside generate(); restored in finally, so plain H3 and real Pika jobs keep their contract.
-        saved = module.H3_ALIGNED_CONTROL_VIDEO, module.PIKA_STEPS, module.pika_sigma_schedule
-        module.H3_ALIGNED_CONTROL_VIDEO, module.PIKA_STEPS, module.pika_sigma_schedule = True, STEPS, sigma_schedule
+        # CLAUDE-NOTE (2026-12-14): WanGP bfb63a8c removed the module flag H3_ALIGNED_CONTROL_VIDEO; the aligned guide is now WanGP's own
+        # "2" letter in video_prompt_type (pipeline.py "aligned_control", ComfyUI MiniMaxH3AddGuide). Use the flag when present, else add "2".
+        legacy_flag = hasattr(module, "H3_ALIGNED_CONTROL_VIDEO")
+        if not legacy_flag and "2" not in prompt_type:
+            arguments["video_prompt_type"] = prompt_type + "2"
+        saved = (module.H3_ALIGNED_CONTROL_VIDEO if legacy_flag else None), module.PIKA_STEPS, module.pika_sigma_schedule
+        if legacy_flag:
+            module.H3_ALIGNED_CONTROL_VIDEO = True
+        module.PIKA_STEPS, module.pika_sigma_schedule = STEPS, sigma_schedule
         self._encode_prompt = shown_encode
         hook = self.transformer.register_forward_pre_hook(SilenceHook(arguments.get("seed") or 0), with_kwargs=True)
         # WanGP's API session swallows prints, so each job leaves a line on disk: the proof this contract actually ran.
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "solar_jobs.log"), "a", encoding="utf-8") as log:
             log.write(f"{time.strftime('%H:%M:%S')} mode={mode} solver={arguments.get('sample_solver')} steps={arguments.get('sampling_steps')} "
-                      f"aligned={module.H3_ALIGNED_CONTROL_VIDEO} first_frame={type(arguments.get('image_start')).__name__} shown={len(items)}\n")
+                      f"aligned={'flag' if legacy_flag else arguments['video_prompt_type']} first_frame={type(arguments.get('image_start')).__name__} shown={len(items)}\n")
         print(f"[H3 SolarRenderer] mode {mode}, {arguments.get('sampling_steps')} steps, aligned structure video, first frame: {arguments.get('image_start') is not None}")
         try:
             return original(*bound.args, **bound.kwargs)
         finally:
             hook.remove()
             del self._encode_prompt
-            module.H3_ALIGNED_CONTROL_VIDEO, module.PIKA_STEPS, module.pika_sigma_schedule = saved
+            if legacy_flag:
+                module.H3_ALIGNED_CONTROL_VIDEO = saved[0]
+            module.PIKA_STEPS, module.pika_sigma_schedule = saved[1], saved[2]
 
     pipeline_cls.generate = generate
     pipeline_cls._h3_solar_installed = True

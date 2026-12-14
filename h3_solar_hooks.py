@@ -37,10 +37,43 @@ def _with_setting(model_def):
     return model_def
 
 
+# CLAUDE-NOTE (2026-11-09, Ilyas: "never ever ever render fast h3 at 1080p until they fix whatever this issue is"): FastH3 Omni's VSA sparse
+# attention breaks into horizontal row/line artifacts above its 1344x768 training size (learnings/h3.md 11-05: 6%/3% of frames at 1080, 0% at
+# 768). This guard rejects any FastH3 job whose resolution has more pixels than 1344x768, inside WanGP, so Deepy, the DR runner, Showrunner and
+# every script are covered. Installed BEFORE the Solar pipeline check so it holds even if SolarRenderer disables itself after a WanGP update.
+# Override ONLY to re-test whether upstream fixed it: env H3_ALLOW_FASTH3_ABOVE_768=1 (Ilyas must ask for that test).
+FASTH3_MAX_PIXELS = 1344 * 768
+
+
+def fasth3_size_error(model_def, inputs):
+    if not (isinstance(model_def, dict) and model_def.get("fasth3")) or os.environ.get("H3_ALLOW_FASTH3_ABOVE_768") == "1":
+        return None
+    try:
+        width, height = map(int, str(inputs.get("resolution", "")).lower().split("x"))
+    except ValueError:
+        return None
+    if width * height > FASTH3_MAX_PIXELS:
+        return (f"FastH3 Omni is blocked at {width}x{height}: above its 1344x768 training size it renders horizontal line artifacts "
+                "(house rule, Ilyas 2026-11-09). Use 1344x768 (or the 480p draft size), then upscale if needed.")
+    return None
+
+
+def _install_fasth3_guard(family):
+    original = getattr(family, "validate_generative_settings", None)
+    if original is None or getattr(original, "_fasth3_guard", False):
+        return
+    def validate_generative_settings(base_model_type, model_def, inputs):
+        return fasth3_size_error(model_def, inputs) or original(base_model_type, model_def, inputs)
+    validate_generative_settings._fasth3_guard = True
+    family.validate_generative_settings = staticmethod(validate_generative_settings)
+    print("[H3 SolarRenderer] FastH3 size guard active (max 1344x768)")
+
+
 def activate():
     from models.minimax_h3 import minimax_h3_handler as handler
     from models.minimax_h3.pipeline import MiniMaxH3Pipeline
 
+    _install_fasth3_guard(handler.family_handler)
     problems = solar.install(MiniMaxH3Pipeline)
     if problems:
         print("[H3 SolarRenderer] DISABLED, WanGP's H3 pipeline changed: " + "; ".join(problems))
