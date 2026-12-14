@@ -69,6 +69,10 @@ def _install_fasth3_guard(family):
     print("[H3 SolarRenderer] FastH3 size guard active (max 1344x768)")
 
 
+# CLAUDE-NOTE (2026-12-14): read by Wan2GPHelper scripts/wangp_update.py, so a WanGP update that breaks this plugin fails preflight.
+STATUS = {"active": False, "problems": []}
+
+
 def activate():
     from models.minimax_h3 import minimax_h3_handler as handler
     from models.minimax_h3.pipeline import MiniMaxH3Pipeline
@@ -77,6 +81,7 @@ def activate():
     problems = solar.install(MiniMaxH3Pipeline)
     if problems:
         print("[H3 SolarRenderer] DISABLED, WanGP's H3 pipeline changed: " + "; ".join(problems))
+        STATUS["problems"] = list(problems)
         return
     family = handler.family_handler
     original = family.query_model_def
@@ -100,6 +105,7 @@ def activate():
 
         query_model_def._h3_solar = True
         family.query_model_def = staticmethod(query_model_def)
+    STATUS["active"] = True
     print("[H3 SolarRenderer] active")
 
 
@@ -123,4 +129,5 @@ try:
     if solar is not None:
         activate()
 except Exception as error:  # never break WanGP startup
+    STATUS["problems"].append(repr(error))
     print(f"[H3 SolarRenderer] failed to activate: {error!r}")
